@@ -27,3 +27,7 @@ dotnet publish src/FeishuLauncher -c Release -r win-x64
 - [build](build) 管理版本号，[Directory.Build.props](Directory.Build.props) 统一项目设置。
 - [docs](docs/README.md) 说明如何运行可控测试和实机对照测试。
 - `artifacts/` 存放本地构建产物，不提交到 Git。
+
+## 许可协议
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）协议。
