@@ -24,7 +24,10 @@ if (Path.GetFileName(exe) == "Feishu.exe")
     Probe(exe, false, type, "--utility-sub-type=network.mojom.NetworkService");
     Probe(exe, false, "--type=Utility", service);
     Probe(Path.Combine(AppContext.BaseDirectory, "FeishuLauncher.Tests.exe"), false, type, service);
-    for (int i = 0; i < 5; i++) Probe(exe, true, service, type);
+    for (int i = 0; i < 5; i++)
+    {
+        Probe(exe, true, service, type);
+    }
     Probe(exe, false, "--type=renderer");
     File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "passed"), "ok");
     return 0;
@@ -37,7 +40,9 @@ try
     foreach (var dir in new[] { folder, app })
     {
         foreach (var file in Directory.GetFiles(AppContext.BaseDirectory))
+        {
             File.Copy(file, Path.Combine(dir.FullName, Path.GetFileName(file)));
+        }
         File.Copy(exe, Path.Combine(dir.FullName, "Feishu.exe"));
     }
     using var self = Process.GetCurrentProcess();
@@ -45,15 +50,18 @@ try
     {
         string passed = Path.Combine(app.FullName, "passed");
         File.Delete(passed);
-        if (Launcher.Run(folder.FullName) != 0 || !File.Exists(passed)) return 1;
+        if (FeishuLauncher.Program.Run(folder.FullName) != 0 || !File.Exists(passed))
+        {
+            return 1;
+        }
         self.Refresh();
-        Console.WriteLine($"PASS {i+1}, handles {self.HandleCount}");
+        Console.WriteLine($"PASS {i + 1}, handles {self.HandleCount}");
     }
     return 0;
 }
 finally
 {
-    // The last debug exit event can precede release of the executable image.
+    // 最后一个调试退出事件可能早于可执行文件映像句柄的释放。
     for (int retry = 0; ; retry++)
     {
         try
@@ -71,7 +79,10 @@ finally
 static Process Start(string image, params string[] arguments)
 {
     var info = new ProcessStartInfo(image) { UseShellExecute = false };
-    foreach (string argument in arguments) info.ArgumentList.Add(argument);
+    foreach (string argument in arguments)
+    {
+        info.ArgumentList.Add(argument);
+    }
     return Process.Start(info)!;
 }
 
@@ -81,6 +92,11 @@ static void Probe(string image, bool blocked, params string[] arguments)
     var timer = Stopwatch.StartNew();
     using var child = Start(image, ["probe", marker, .. arguments]);
     if (!child.WaitForExit(10000) || child.ExitCode != (blocked ? 1 : 0) || File.Exists(marker) == blocked)
+    {
         throw new Exception($"Unexpected result for {string.Join(' ', arguments)}");
-    if (blocked) Console.WriteLine($"Parent observed exit after {timer.ElapsedMilliseconds} ms");
+    }
+    if (blocked)
+    {
+        Console.WriteLine($"Parent observed exit after {timer.ElapsedMilliseconds} ms");
+    }
 }
