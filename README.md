@@ -1,11 +1,17 @@
 # 飞书启动器
 
-适用于 Windows x64 和 .NET 10。先从托盘正常退出飞书，在项目根目录运行以下命令并保持启动器窗口打开。
+适用于 Windows 10 及以上 x64 系统。发布版是 Native AOT 单文件程序，只需复制 `FeishuLauncher.exe`，无需另装 .NET 运行时。请先从托盘正常退出飞书，再运行启动器并保持窗口打开。
+
+## 从源码发布
+
+构建机需要 .NET 10 或更高版本的 SDK、Visual Studio 的“使用 C++ 的桌面开发”工作负载和 Windows SDK。在仓库根目录执行以下命令。
 
 ```powershell
-dotnet build -c Release
-.\artifacts\bin\FeishuLauncher\release\FeishuLauncher.exe
+dotnet publish src/FeishuLauncher -c Release -r win-x64
+.\artifacts\publish\FeishuLauncher\release_win-x64\FeishuLauncher.exe
 ```
+
+## 工作方式
 
 发现已有 Feishu 进程时直接返回 2，未接管。启动器从 %LOCALAPPDATA%\Feishu\Feishu.exe 启动，使用 DEBUG_PROCESS 跟踪后代。仅当运行映像为同目录下的 app\Feishu.exe 且同时存在以下两个完整参数时，在创建调试事件中终止该进程。
 
@@ -16,7 +22,7 @@ dotnet build -c Release
 
 ## 仓库结构
 
-- [src/FeishuLauncher](src/FeishuLauncher) 包含启动器和 Windows 调试接口声明。
+- [src/FeishuLauncher](src/FeishuLauncher) 包含启动器，CsWin32 根据 [NativeMethods.txt](src/FeishuLauncher/NativeMethods.txt) 在编译时生成 Windows API 绑定。
 - [tests/FeishuLauncher.Tests](tests/FeishuLauncher.Tests) 包含独立运行的进程树测试程序。
 - [build](build) 管理版本号，[Directory.Build.props](Directory.Build.props) 统一项目设置。
 - [docs](docs/README.md) 说明如何运行可控测试和实机对照测试。

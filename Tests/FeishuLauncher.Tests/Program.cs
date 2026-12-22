@@ -51,7 +51,22 @@ try
     }
     return 0;
 }
-finally { folder.Delete(true); }
+finally
+{
+    // The last debug exit event can precede release of the executable image.
+    for (int retry = 0; ; retry++)
+    {
+        try
+        {
+            folder.Delete(true);
+            break;
+        }
+        catch (UnauthorizedAccessException) when (retry < 10)
+        {
+            Thread.Sleep(50);
+        }
+    }
+}
 
 static Process Start(string image, params string[] arguments)
 {

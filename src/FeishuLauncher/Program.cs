@@ -2,7 +2,12 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
-using static Native;
+using Windows.Wdk.System.Threading;
+using Windows.Win32.Foundation;
+using Windows.Win32.System.Threading;
+using static Windows.Win32.PInvoke;
+using static Windows.Win32.Foundation.NTSTATUS;
+using static Windows.Win32.System.Diagnostics.Debug.DEBUG_EVENT_CODE;
 
 internal static class Launcher
 {
@@ -32,17 +37,8 @@ internal static class Launcher
 
     internal static int Run(string folder)
     {
-        const uint DebugProcess = 1;
-        string entry = Path.Combine(folder, "Feishu.exe");
+        StartFeishu(folder);
         string app = Path.Combine(folder, "app", "Feishu.exe");
-        var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>() };
-        Check(CreateProcessW(entry, new StringBuilder($"\"{entry}\""), 0, 0, false, DebugProcess,
-            0, folder, ref startup, out var root));
-        CloseHandle(root.Thread);
-        CloseHandle(root.Process);
-        Check(DebugSetProcessKillOnExit(false));
-
-        const uint Continue = 0x10002, NotHandled = 0x80010001;
         var awaitingBreakpoint = new HashSet<uint>();
         int live = 0;
         bool entrySeen = false;
@@ -51,54 +47,56 @@ internal static class Launcher
         do
         {
             Check(WaitForDebugEventEx(out var e, uint.MaxValue));
-            uint status = Continue;
+            var status = DBG_CONTINUE;
             try
             {
-                switch (e.Code)
+                switch (e.dwDebugEventCode)
                 {
-                    case 1: // EXCEPTION_DEBUG_EVENT
-                        if (e.ExceptionCode != 0x80000003 || e.FirstChance == 0 || !awaitingBreakpoint.Remove(e.ProcessId))
-                            status = NotHandled;
+                    case EXCEPTION_DEBUG_EVENT:
+                        if (e.u.Exception.ExceptionRecord.ExceptionCode != STATUS_BREAKPOINT ||
+                            e.u.Exception.dwFirstChance == 0 || !awaitingBreakpoint.Remove(e.dwProcessId))
+                            status = DBG_EXCEPTION_NOT_HANDLED;
                         break;
-                    case 3: // CREATE_PROCESS_DEBUG_EVENT
+                    case CREATE_PROCESS_DEBUG_EVENT:
                         live++;
-                        awaitingBreakpoint.Add(e.ProcessId);
-                        if (e.File != 0) CloseHandle(e.File);
+                        awaitingBreakpoint.Add(e.dwProcessId);
+                        var info = e.u.CreateProcessInfo;
+                        if (!info.hFile.IsNull) CloseHandle(info.hFile);
                         if (!entrySeen)
                         {
                             entrySeen = true;
                             break;
                         }
-                        if (!IsApp(e.Process, app)) break;
+                        if (!IsApp(info.hProcess, app)) break;
 
-                        if (IsSelectionService(e.Process))
+                        if (IsSelectionService(info.hProcess))
                         {
-                            Check(TerminateProcess(e.Process, 1));
-                            Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} 已拦截划词服务 PID {e.ProcessId}");
+                            Check(TerminateProcess(info.hProcess, 1));
+                            Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} 已拦截划词服务 PID {e.dwProcessId}");
                         }
                         else if (!sawApp)
                         {
                             sawApp = true;
-                            Console.WriteLine($"已观察到受管飞书 PID {e.ProcessId}");
+                            Console.WriteLine($"已观察到受管飞书 PID {e.dwProcessId}");
                         }
                         break;
-                    case 5: // EXIT_PROCESS_DEBUG_EVENT
-                        awaitingBreakpoint.Remove(e.ProcessId);
+                    case EXIT_PROCESS_DEBUG_EVENT:
+                        awaitingBreakpoint.Remove(e.dwProcessId);
                         live--;
                         break;
-                    case 6: // LOAD_DLL_DEBUG_EVENT
-                        if (e.File != 0) CloseHandle(e.File);
+                    case LOAD_DLL_DEBUG_EVENT:
+                        if (!e.u.LoadDll.hFile.IsNull) CloseHandle(e.u.LoadDll.hFile);
                         break;
                 }
             }
             catch (Win32Exception error)
             {
                 failed = true;
-                Console.Error.WriteLine($"PID {e.ProcessId} 无法检查或拦截，已放行 ({error.NativeErrorCode}) {error.Message}");
+                Console.Error.WriteLine($"PID {e.dwProcessId} 无法检查或拦截，已放行 ({error.NativeErrorCode}) {error.Message}");
             }
             finally
             {
-                Check(ContinueDebugEvent(e.ProcessId, e.ThreadId, status));
+                Check(ContinueDebugEvent(e.dwProcessId, e.dwThreadId, status));
             }
         } while (live > 0);
 
@@ -106,46 +104,66 @@ internal static class Launcher
         return sawApp && !failed ? 0 : 1;
     }
 
-    private static bool IsApp(nint process, string app)
+    private static unsafe void StartFeishu(string folder)
     {
-        int size = 32768;
-        var path = new StringBuilder(size);
-        Check(QueryFullProcessImageNameW(process, 0, path, ref size));
-        return app.Equals(path.ToString(), StringComparison.OrdinalIgnoreCase);
+        string entry = Path.Combine(folder, "Feishu.exe");
+        Span<char> command = $"\"{entry}\"\0".ToCharArray();
+        var startup = new STARTUPINFOW { cb = (uint)sizeof(STARTUPINFOW) };
+        Check(CreateProcess(entry, ref command, null, null, false, PROCESS_CREATION_FLAGS.DEBUG_PROCESS,
+            null, folder, startup, out var root));
+        CloseHandle(root.hThread);
+        CloseHandle(root.hProcess);
+        Check(DebugSetProcessKillOnExit(false));
     }
 
-    private static bool IsSelectionService(nint process)
+    private static unsafe bool IsApp(HANDLE process, string app)
     {
-        // ProcessCommandLineInformation returns a local UNICODE_STRING followed by its text.
-        const int ProcessCommandLineInformation = 60;
-        const int size = 65536 + 16;
-        nint buffer = Marshal.AllocHGlobal(size);
+        const int capacity = 32768;
+        uint size = capacity;
+        char* path = stackalloc char[capacity];
+        Check(QueryFullProcessImageName(process, 0, path, &size));
+        return new ReadOnlySpan<char>(path, (int)size).Equals(app, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static unsafe string ReadCommandLine(HANDLE process)
+    {
+        // UNICODE_STRING.Length is a byte count and excludes the trailing null.
+        var buffer = GC.AllocateUninitializedArray<byte>(sizeof(UNICODE_STRING) + ushort.MaxValue + 1);
+        fixed (byte* data = buffer)
+        {
+            var status = Windows.Wdk.PInvoke.NtQueryInformationProcess(process,
+                PROCESSINFOCLASS.ProcessCommandLineInformation, data, (uint)buffer.Length, null);
+            if (status.Value < 0)
+                throw new Win32Exception(status.Value, $"读取命令行失败 NTSTATUS {status}");
+
+            var command = *(UNICODE_STRING*)data;
+            return new string(command.Buffer.Value, 0, command.Length / sizeof(char));
+        }
+    }
+
+    private static unsafe bool IsSelectionService(HANDLE process)
+    {
+        var argv = CommandLineToArgv(ReadCommandLine(process), out int count);
+        Check(argv != null);
         try
         {
-            int result = NtQueryInformationProcess(process, ProcessCommandLineInformation, buffer, size, out _);
-            if (result < 0) throw new Win32Exception(result, $"读取命令行失败 NTSTATUS 0x{result:X8}");
-            int length = (ushort)Marshal.ReadInt16(buffer) / 2;
-            string command = Marshal.PtrToStringUni(Marshal.ReadIntPtr(buffer, 8), length);
-            nint argv = CommandLineToArgvW(command, out int count);
-            Check(argv != 0);
-            try
+            bool utility = false, selection = false;
+            for (int i = 1; i < count; i++)
             {
-                bool utility = false, selection = false;
-                for (int i = 1; i < count; i++)
-                {
-                    string? arg = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
-                    utility |= arg == "--type=utility";
-                    selection |= arg == "--utility-sub-type=text_picker.selection.mojom.SelectionService";
-                }
-                return utility && selection;
+                ReadOnlySpan<char> arg = argv[i].AsSpan();
+                utility |= arg is "--type=utility";
+                selection |= arg is "--utility-sub-type=text_picker.selection.mojom.SelectionService";
             }
-            finally { LocalFree(argv); }
+            return utility && selection;
         }
-        finally { Marshal.FreeHGlobal(buffer); }
+        finally
+        {
+            LocalFree((HLOCAL)argv);
+        }
     }
 
     private static void Check(bool success)
     {
-        if (!success) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (!success) throw new Win32Exception(Marshal.GetLastPInvokeError());
     }
 }

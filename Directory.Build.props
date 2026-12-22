@@ -8,4 +8,9 @@
     <Nullable>enable</Nullable>
     <ArtifactsPath>$(MSBuildThisFileDirectory)artifacts</ArtifactsPath>
   </PropertyGroup>
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
+      <_Parameter1>windows10.0.10240</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
 </Project>

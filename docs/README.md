@@ -11,6 +11,15 @@ dotnet build -c Release
 
 测试程序在临时目录模拟入口提前退出、多代子进程和连续拉起服务。它检查子进程退出码和进入 Main 后写入的标记，覆盖精确匹配、相似参数、其他映像和正常渲染进程。成功时输出三轮 PASS 和每轮结束后的句柄数，退出码为 0。
 
+## Native AOT 测试
+
+安装[发布所需工具](../README.md#从源码发布)后，可将同一套进程树测试编译为原生程序。它直接调用启动器的调试循环，并在临时目录中运行原生测试子进程。
+
+```powershell
+dotnet publish tests/FeishuLauncher.Tests -c Release -r win-x64 -p:PublishAot=true
+.\artifacts\publish\FeishuLauncher.Tests\release_win-x64\FeishuLauncher.Tests.exe
+```
+
 ## 实机对照
 
 保持划词开关开启。每次切换启动方式前从托盘正常退出飞书，避免复用已有实例。

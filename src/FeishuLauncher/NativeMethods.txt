@@ -1,0 +1,14 @@
+CreateProcess
+DebugSetProcessKillOnExit
+WaitForDebugEventEx
+ContinueDebugEvent
+QueryFullProcessImageName
+NtQueryInformationProcess
+CommandLineToArgvW
+LocalFree
+TerminateProcess
+CloseHandle
+UNICODE_STRING
+STATUS_BREAKPOINT
+DBG_CONTINUE
+DBG_EXCEPTION_NOT_HANDLED
