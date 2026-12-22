@@ -23,7 +23,7 @@ if (Path.GetFileName(exe) == "Feishu.exe")
     Probe(exe, false, type, "prefix " + service);
     Probe(exe, false, type, "--utility-sub-type=network.mojom.NetworkService");
     Probe(exe, false, "--type=Utility", service);
-    Probe(Path.Combine(AppContext.BaseDirectory, "Tests.exe"), false, type, service);
+    Probe(Path.Combine(AppContext.BaseDirectory, "FeishuLauncher.Tests.exe"), false, type, service);
     for (int i = 0; i < 5; i++) Probe(exe, true, service, type);
     Probe(exe, false, "--type=renderer");
     File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "passed"), "ok");
