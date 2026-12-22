@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Install dotnet tool
+        run: dotnet tool install -g dotnetCampus.TagToVersion
+
+      - name: Set tag to version
+        run: dotnet TagToVersion -t ${{ github.ref }}
+        env:
+          DOTNET_ROLL_FORWARD: Major
+
+      - name: Build
+        run: dotnet build -c Release
+
+      - name: Test
+        run: .\artifacts\bin\FeishuLauncher.Tests\release\FeishuLauncher.Tests.exe
+
+      - name: Publish Native AOT
+        run: dotnet publish src/FeishuLauncher -c Release -r win-x64
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $publishDir = "artifacts/publish/FeishuLauncher/release_win-x64"
+          $releaseDir = "artifacts/release"
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          Copy-Item "$publishDir/FeishuLauncher.exe" "$releaseDir/FeishuLauncher.exe"
+          Compress-Archive -Path "$publishDir/FeishuLauncher.exe", "LICENSE", "README.md" -DestinationPath "$releaseDir/FeishuLauncher-win-x64.zip" -Force
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            artifacts/release/FeishuLauncher.exe
+            artifacts/release/FeishuLauncher-win-x64.zip
