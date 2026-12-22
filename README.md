@@ -2,6 +2,8 @@
 
 一个用来屏蔽 Windows 版飞书全局划词的小工具。它通过 Windows 调试 API 启动并跟踪飞书，在后台的划词服务（`SelectionService`）拉起时直接将其终止，不影响飞书其他正常使用。
 
+![飞书全局划词弹窗](docs/images/selection-popup.png)
+
 适用于 Windows 10 及以上（x64），单文件绿色版，直接运行 `FeishuLauncher.exe` 即可。
 
 ## 使用方式
