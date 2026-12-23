@@ -56,6 +56,7 @@
 关键补充观测：
 
 - **句柄继承无法绕过登录 SID 限制**：为新建桌面单独授权并尝试继承窗口站与桌面句柄，仍无法让禁用登录 SID 的进程正常初始化（`0xC0000142`）。
+- **受限 SID 列表的读隔离依赖目录 ACL**：`限制读写的 SID 列表` 中包含 `BUILTIN\Users` 时，仅在 `BUILTIN\Users` 无读权限的路径（如 `%TEMP%`）下能阻断外部读取；在 `BUILTIN\Users` 拥有默认读权限的卷上外部读取仍会成功。
 - **路径重定向对比**：通过组中 Electron 校验 `app.getPath('userData')` 并在指定目录生成了 `Local State` 与输出文件；而仅修改 `APPDATA` 等环境变量时，`SHGetKnownFolderPath` 仍返回系统原始漫游目录。
 
 ## 独立 Win32 Desktop
@@ -79,7 +80,7 @@
 
 **结论**：`Container` 隔离级别可阻止进程识别已知宿主窗口并阻断标记鼠标事件，但 `Desktop` 级别仍可识别宿主窗口，且两者均能成功注册低级鼠标钩子。
 
-实验在同一交互会话的默认桌面上允许 GUI、关闭输入注入、请求禁止剪贴板，由宿主向当前光标位置发送带标记的绝对坐标合成鼠标移动事件（注意：零位移合成事件连普通对照进程都无法收到，验证时必须使用有效坐标位移；策略说明见 [MXC UI Policy Schema](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/UIPolicy_Schema.md)）：
+实验在同一交互会话的默认桌面上允许 GUI、关闭输入注入、请求禁止剪贴板，由宿主通过 `SendInput` 向当前光标位置发送带标记的绝对虚拟桌面坐标合成鼠标移动事件（注意：相对零位移的 `mouse_event` 连普通对照进程都无法收到，需改用绝对虚拟桌面坐标；策略说明见 [MXC UI Policy Schema](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/UIPolicy_Schema.md)，其中对全局 Hooks、Raw Input 与 Foreground 的限制目前仍列为待实现项）：
 
 | 进程模式 | 自身窗口可见 | 识别已知宿主窗口 | 注册低级鼠标钩子 | 收到标记鼠标事件 |
 | --- | --- | --- | --- | --- |
@@ -98,14 +99,14 @@
 | WinForms 单进程 | 通过 | 容器会使用自身的包临时目录；显式传递文件路径后宿主可正常核对输出 |
 | WinForms 子进程文件访问 | 通过 | 可读取授权目录文件；目录外文件 `File.Exists` 为真，但实际读取被拒绝 |
 | Electron 普通启动（对照） | 通过 | 输出正确，退出码 `0` |
-| Electron 放入 ProcessContainer | `0x80000003` | 切换 `Desktop` 模式、禁用 GPU 或显式放开桌面系统控制后均仍失败 |
+| Electron 放入 ProcessContainer | `0x80000003` | 仅运行 `electron.exe --version` 即在沙盒早期初始化阶段崩溃；切换 `Desktop` 模式、禁用 GPU 或显式放开桌面系统控制后均仍失败 |
 | Electron 仅运行 Node.js（无 GUI） | 通过 | 未初始化 Chromium 图形与渲染沙盒 |
 | Electron 禁网样例 + 关闭 Chromium 沙盒 | 通过 | 证实冲突与 [Chromium 进程沙盒](https://www.electronjs.org/docs/latest/tutorial/sandbox)相关；仅用于定位原因，不应部署 |
 | 飞书 `app\Feishu.exe` + 独立配置路径 | `0x80000003` | 参数与环境变量未阻止其尝试访问原有 `%APPDATA%\LarkShell` |
 | 飞书授权读写 `LarkShell` 后复测 | `0x80000003` | 对应目录的拒绝日志消失，但仍崩溃；切换 `Handles` 模式同样失败 |
 | 飞书安装入口 `%LOCALAPPDATA%\Feishu\Feishu.exe` | 入口返回 `0` | 未留下可用飞书主进程，判为失败 |
 
-> MXC 的 Block 诊断日志同时记录过对桌面、下载目录及 Chromium 注册表项的访问拒绝，但尚无证据表明其中某一条是崩溃的直接根因。排查此类问题时，不应因看到拒绝日志而盲目放开整盘或用户目录权限。
+> MXC 的 Block 诊断日志同时记录过对 `dbghelp.dll`、桌面、下载目录及 Chromium 注册表项的访问拒绝，但尚无证据表明其中某一条是崩溃的直接根因（社区同类反馈如 `openai/codex#57505` 指出 Windows MXC 下 Chromium 沙盒初始化调用 `CreateWindowStationW` 会被拒绝）。排查此类问题时，不应因看到拒绝日志而盲目放开整盘或用户目录权限。另需注意，MXC `ProcessContainer` 要求自定义环境变量必须包含 `SYSTEMROOT` 与 `LOCALAPPDATA`，且容器内 `Path.GetTempPath()` 会优先使用容器自身的包临时目录而非启动器传入的 `TEMP`/`TMP`。
 
 ## MXC IsolationSession
 
@@ -119,12 +120,13 @@
 
 排查与风险提示：
 
-- 遇到 `LoadUserProfile` 失败时应停止反复重试创建，避免在系统中残留无法清理的隔离用户配置目录；需按时间戳关联 `IsolationSession.log` 与 User Profile Service 事件日志进行诊断。
-- 即使会话创建成功，交互体验仍需单独验证（社区已有缺少虚拟鼠标支持等反馈）。相关架构与已知问题见 [MXC 可用性说明](https://github.com/microsoft/mxc/blob/main/docs/backends/isolation-session/availability.md)、[会话生命周期架构](https://github.com/microsoft/mxc/blob/main/docs/development/architecture/backends/isolation-session/state-aware-rust.md) 与 [交互会话讨论](https://github.com/microsoft/mxc/issues/1705)。
+- 满足 OS 版本门槛且 `GetAvailableBackends()` 列出 `IsolationSession` 并不能保证设备已启用该能力（且 MXC 无法自行开启；同时 `WindowsSandbox`、`Hyperlight` 虽可能出现在可用列表中，但在 V1 SDK 中仍属实验性后端、无法直接创建）。此外，在非交互会话中调用会失败（如计划任务中 `ActivateInstance` 返回 `0x80070005`，Session 0 中 `StartSessionAsync` 返回 `0x80040233`）。
+- 遇到 `LoadUserProfile` 失败时应停止反复重试创建，避免在系统中残留无法通过 MXC 接口清理的隔离用户配置目录；需按时间戳关联 `IsolationSession.log` 与 User Profile Service 事件日志进行诊断。
+- 即使会话创建成功，飞书默认按用户安装在 `%LOCALAPPDATA%\Feishu\app` 下，跨隔离账户启动还需处理程序目录部署或 ACL 授权，且交互体验仍需单独验证（社区已有缺少虚拟鼠标支持等反馈）。相关架构与已知问题见 [MXC 可用性说明](https://github.com/microsoft/mxc/blob/main/docs/backends/isolation-session/availability.md)、[会话生命周期架构](https://github.com/microsoft/mxc/blob/main/docs/development/architecture/backends/isolation-session/state-aware-rust.md) 与 [交互会话讨论](https://github.com/microsoft/mxc/issues/1705)。
 
 ## Windows Sandbox 与 Hyper-V
 
-- **Windows Sandbox 可运行默认沙盒下的 Electron**：通过 `wsb start` 启动临时实例（关闭网络、麦克风与剪贴板，只读映射样例，仅可写映射结果目录），将样例复制至来宾内执行后正常输出预期结果。若实例刚启动尚未完成交互桌面登录，以 `ExistingLogin` 执行命令可能返回 `0x80070520`，需等待交互会话就绪后再执行（配置参考 [Windows Sandbox 配置说明](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)）。
+- **Windows Sandbox 可运行默认沙盒下的 Electron**：通过 `wsb start` 启动临时实例（关闭网络、麦克风与剪贴板，只读映射样例，仅可写映射结果目录），将样例复制至来宾内执行后正常输出预期结果。需注意 `wsb start` 本身不会建立交互登录会话，直接以 `ExistingLogin` 执行会返回 `0x80070520`，必须先执行 `wsb connect --id <id>` 建立交互会话后再执行命令（配置参考 [Windows Sandbox 配置说明](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)）。
 - **Windows Sandbox 单实例限制**：并发启动第二个不同 ID 的实例时，系统返回 `0x800401F6`（`CO_E_APPSINGLEUSE`），与 [Windows Sandbox FAQ](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-faq) 所述限制一致。
 - **Hyper-V 宿主依赖**：需要 `vmms`、`vmcompute` 服务运行，以及 Hyper-V PowerShell 管理模块、`vmconnect.exe` 与 `mstsc.exe` 就绪。执行 `Get-VM` / `Get-VMHost` 及创建来宾需要管理员或 Hyper-V Administrators 权限；真实飞书在来宾内的完整体验尚待按下方流程验收。
 
