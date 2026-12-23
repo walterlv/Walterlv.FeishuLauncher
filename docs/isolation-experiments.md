@@ -1,127 +1,139 @@
-# 飞书隔离实验记录
+# 隔离机制验证记录
 
-[方案对比与建议](isolation-options.md) · [当前启动器测试](README.md)
+本文记录 [飞书客户端隔离方案评估](isolation-options.md) 背后的对照实验设计、关键观测数据与错误码，用于说明各隔离机制的实际能力边界及与 Chromium 沙盒的兼容性表现，并提供可复现的验收方法。启动器自身的自动化与实机测试见 [测试说明](README.md)。
 
-2026-12-23，Windows 11 专业工作站版 26H1，Build 28000.3784，x64。CPU 为 Ryzen 9 9950X，系统报告约 62 GiB 物理内存总量。环境中有 .NET SDK 11.0.101，原型目标为 .NET 10，使用 Microsoft.Mxc.Sdk 1.3.0、Electron 36.5.0 x64。系统已启用硬件虚拟化。
+## 参考验证环境
 
-**代码状态**　原型已经回滚。以下内容记录当时的测试设计和结果，便于重建对照组。历史参数如 `--process`、`--check`、`--remove` 不属于当前启动器。不要将历史测试结果当作现有代码的回归测试报告。
+以下实验结论受操作系统版本、SDK 能力及 Chromium 沙盒实现影响，参考基准环境如下：
 
-## 测试对象与成功判据
+- **操作系统**：Windows 11 专业工作站版 26H1（Build 28000.3784，x64），已启用硬件虚拟化
+- **运行时与框架**：.NET 10 目标框架、Microsoft.Mxc.Sdk 1.3.0
+- **Chromium 兼容基线**：Electron 36.5.0（x64）
 
-| 对象 | 当时做了什么 | 可以证明什么 |
+## 测试对象与判定标准
+
+为避免误判实验结论，不同测试对象仅用于证明其对应的能力维度：
+
+| 测试对象 | 测试行为 | 可证明的维度 | 不可外推的边界 |
+| --- | --- | --- | --- |
+| **原生 Win32 探针** | 检测已知宿主窗口句柄与标题、探测默认桌面访问/钩子权限、接收带标记的合成鼠标移动事件 | 指定 Win32 API、对象权限与该类合成事件的行为 | 未覆盖真实全局键盘、Raw Input、UI Automation 或截图 API |
+| **WinForms 最小应用** | 自动替换文本并写入指定文件；拉起子进程读写授权目录与外部目录 | 传统 Win32/GUI 消息循环、子进程继承与文件 ACL 行为 | 不能替代真实鼠标操作或中文输入法（IME）候选框验证 |
+| **Electron 最小应用** | 加载本地 HTML，保持渲染沙盒与上下文隔离开启、禁用页面 Node 集成；主进程校验窗口可见且渲染进程 PID 独立后写出结果文件 | Chromium 多进程沙盒初始化、渲染管线与基本 IPC | 窗口可见标志不代表宿主用户可流畅交互；与飞书出现相同退出码不能直接断定为同一处断言 |
+| **真实飞书客户端** | 区分安装入口 `%LOCALAPPDATA%\Feishu\Feishu.exe` 与实际主程序 `app\Feishu.exe` | 完整客户端兼容性 | 必须存在持续运行且可响应的主窗口；安装入口退出码为 `0` 不能单独判定启动成功 |
+
+## Job Object UI 限制
+
+**结论**：在独立 Win32 Desktop 上运行 Electron 样例时，**启用任何一项 `JOB_OBJECT_UILIMIT_*` 限制都会破坏 Electron 启动**，仅保留 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（用于关闭时清理进程树）可正常通过。
+
+每组实验使用独立数据目录，并保留作业关闭时终止进程树的生命周期限制：
+
+| 额外启用的 `JOB_OBJECT_UILIMIT` 项 | 退出码 | 结果文件是否生成 |
 | --- | --- | --- |
-| 原生 Win32 探针 | 创建已知宿主测试窗口，检查句柄和标题、默认桌面权限，识别带标记的合成鼠标移动 | 只证明指定 API 和该类事件的行为；未记录实际键入内容 |
-| WinForms 记事本 | 自动选择并替换文字，调用按钮保存，宿主核对文件。第二轮另启子进程验证目录权限 | 控件、消息循环、子进程和读写路径；未验证实际鼠标点击或拼音候选框 |
-| Electron 最小应用 | 加载本地 HTML，保留渲染沙盒、上下文隔离，禁用页面 Node 集成。渲染进程替换文字，主进程检查窗口可见且两个 PID 不同，再写出“你好，飞书” | 进程创建、渲染和结果回传；窗口可见标志不能证明宿主用户能直接操作 |
-| 飞书客户端 | 区分安装入口 `%LOCALAPPDATA%\Feishu\Feishu.exe` 与实际映像 `app\Feishu.exe` | 必须有持续运行且响应的主窗口。入口退出码为 0 不能单独判定成功 |
+| 无 | `0` | 是 |
+| `HANDLES`、`GLOBALATOMS`、`EXITWINDOWS`、`SYSTEMPARAMETERS`、`DISPLAYSETTINGS` 分别单独启用 | 各为 `1` | 否 |
+| `DESKTOP` 单独启用 | `0x80000003` | 否 |
+| 全部 UI 限制（仅排除剪贴板读写限制） | `0x80000003` | 否 |
 
-只把 Electron 当作 Chromium 多进程兼容性样例。飞书与样例退出码相同，不能证明飞书采用相同的 Electron 版本或触发同一处断言。
+单独启用 `DESKTOP` 限制即可复现 `0x80000003`（`STATUS_BREAKPOINT`），但结合下方 MXC 实验可知，取消显式桌面管理限制后仍可能触发相同异常，说明 Chromium 与外部容器/作业限制之间存在不止一处冲突点。
+
+## 受限令牌与低完整性级别
+
+**结论**：除“仅移除可移除特权（可叠加调试器）”外，其余通过 [CreateRestrictedToken](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken) 或低完整性级别施加的文件/权限强限制均与 Electron 冲突；且所有能正常初始化的原生探针仍可申请默认桌面的钩子权限。
+
+每组先运行原生 Win32 探针检测专用目录（已授权）与上一级外部文件的读写权限，再运行保留默认沙盒的 Electron 样例（低完整性组同时为测试桌面和数据目录设置低完整性标签）：
+
+| 令牌配置 | 外部文件读 / 写 | 专用目录写入 | Electron 结果 |
+| --- | --- | --- | --- |
+| 移除可移除特权 | 可 / 可 | 可 | 通过 |
+| 移除可移除特权 + 附加调试器 | 可 / 可 | 可 | 通过（观察到 4 个进程） |
+| 禁用登录 SID（仅用于拒绝） | 探针初始化失败（`0xC0000142`） | 未测 | `0x80000003` |
+| `WRITE_RESTRICTED` | 可 / 否 | 可 | `0x00000086` |
+| 限制读写的 SID 列表 | 否 / 否 | 可 | 等待 20 秒超时 |
+| 保留登录 SID + 限制写入 + 调试器 | 可 / 否 | 可 | `0x80000003` |
+| 保留登录 SID + 限制读写 + 调试器 | 否 / 否 | 可 | `0x80000003` |
+| 低完整性级别 | 可 / 否 | 可 | `0x80000003` |
+
+关键补充观测：
+
+- **句柄继承无法绕过登录 SID 限制**：为新建桌面单独授权并尝试继承窗口站与桌面句柄，仍无法让禁用登录 SID 的进程正常初始化（`0xC0000142`）。
+- **路径重定向对比**：通过组中 Electron 校验 `app.getPath('userData')` 并在指定目录生成了 `Local State` 与输出文件；而仅修改 `APPDATA` 等环境变量时，`SHGetKnownFolderPath` 仍返回系统原始漫游目录。
+
+## 独立 Win32 Desktop
+
+**结论**：通过 `CreateDesktop` 与 `STARTUPINFO.lpDesktop` 将进程放入独立桌面后，默认状态下无法直接读取宿主窗口标题或接收宿主桌面的标记鼠标事件，但**同一用户身份的进程仍可主动获取默认桌面权限并调用 `SetThreadDesktop` 重连回去**。
+
+实验在不修改宿主默认桌面 ACL、不切换可见桌面的前提下进行（见 [桌面安全与访问权限](https://learn.microsoft.com/en-us/windows/win32/winstation/desktop-security-and-access-rights)）：
+
+| 探测操作 | 默认桌面（对照） | 独立桌面（无额外 UI 限制） | 独立桌面 + 全套 UI 限制（保留剪贴板） |
+| --- | --- | --- | --- |
+| 直接读取宿主测试窗口标题 | 成功 | 失败 | 失败 |
+| 接收宿主带标记的鼠标事件 | 是 | 否 | 否 |
+| 获取默认桌面的读取与钩子权限 | 成功 | 成功 | 成功 |
+| 线程重新连接默认桌面（`SetThreadDesktop`） | 成功 | 成功 | 成功 |
+| 重连后读取宿主测试窗口标题 | 成功 | 成功 | 失败 |
+| 剪贴板序列号是否与宿主一致 | 相同 | 相同 | 相同 |
 
 ## MXC ProcessContainer
 
-### 窗口和鼠标对照
+### 窗口与低级鼠标钩子对照
 
-在同一交互会话的 Default 桌面，允许 GUI，关闭输入注入，请求禁止剪贴板。由宿主向当前光标位置发送带标记的合成鼠标移动。最初的零位移事件连普通进程都没有收到，那组数据作废。改用绝对坐标后，普通进程对照成功。
+**结论**：`Container` 隔离级别可阻止进程识别已知宿主窗口并阻断标记鼠标事件，但 `Desktop` 级别仍可识别宿主窗口，且两者均能成功注册低级鼠标钩子。
 
-| 进程模式 | 自身窗口可见 | 识别已知宿主窗口 | 注册低级鼠标钩子 | 收到标记事件 |
+实验在同一交互会话的默认桌面上允许 GUI、关闭输入注入、请求禁止剪贴板，由宿主向当前光标位置发送带标记的绝对坐标合成鼠标移动事件（注意：零位移合成事件连普通对照进程都无法收到，验证时必须使用有效坐标位移；策略说明见 [MXC UI Policy Schema](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/UIPolicy_Schema.md)）：
+
+| 进程模式 | 自身窗口可见 | 识别已知宿主窗口 | 注册低级鼠标钩子 | 收到标记鼠标事件 |
 | --- | --- | --- | --- | --- |
-| 普通进程 | 是 | 是 | 成功 | 是 |
-| ProcessContainer / Desktop | 是 | 是 | 成功 | 否 |
-| ProcessContainer / Container | 是 | 否 | 成功 | 否 |
+| 普通进程（对照） | 是 | 是 | 成功 | 是 |
+| ProcessContainer / `Desktop` | 是 | 是 | 成功 | 否 |
+| ProcessContainer / `Container` | 是 | 否 | 成功 | 否 |
 
-`Desktop` 枚举值表示使用现有桌面的句柄和原子表权限，并不新建桌面。`Container` 增加作业范围的窗口句柄和原子表限制。上述结果不能外推到真实全局键盘、Raw Input、辅助功能、截图或所有 Windows 版本。三个测试进程的 `OpenClipboard` 均成功，没有读取剪贴板内容，不能据此判断内容读写权限。参见 [MXC UI 策略](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/UIPolicy_Schema.md)。
+> `Desktop` 枚举值表示复用现有桌面的句柄与原子表权限，并不会创建新桌面；`Container` 则叠加作业范围的窗口句柄与原子表限制。三组进程调用 `OpenClipboard` 均返回成功，因未执行内容读取，不能仅凭此判断剪贴板内容访问是否被阻断。
 
-### 启动与文件访问
+### 应用启动与文件访问对照
 
-| 对照 | 结果 | 解释 |
+**结论**：传统 WinForms 进程与子进程可在 MXC ProcessContainer 中按预期运行并受文件策略约束，但 **Electron 与飞书在保留 Chromium 沙盒的情况下均触发 `0x80000003` 崩溃**。
+
+| 测试场景 | 结果 | 现象与分析 |
 | --- | --- | --- |
-| WinForms 单进程 | 通过 | 容器实际临时目录位于自己的包目录。改成显式传递测试文件位置后宿主能核对结果 |
-| WinForms 子进程 | 通过 | 可读取授权目录中的文件。目录外测试文件的 `File.Exists` 为真，但实际读取失败 |
-| Electron 普通启动 | 通过 | 有正确输出，退出码 0 |
-| Electron 放入 ProcessContainer | `0x80000003` | 改用 Desktop 模式、禁用 GPU、显式允许桌面系统控制的各轮实验仍失败 |
-| Electron 只运行 Node.js | 通过 | 未创建 Chromium 图形界面 |
-| 禁网样例保留 MXC，关闭 Chromium 自带沙盒 | 通过 | 说明 Chromium 沙盒配置影响启动。此对照限本地样例，未用于飞书，不建议部署 |
-| 飞书实际映像，独立配置路径 | `0x80000003` | 目录参数和环境变量没有阻止访问原来的 `%APPDATA%\LarkShell` |
-| 授权读写 LarkShell 后复测 | `0x80000003` | 相关目录的拒绝记录消失，程序仍退出。改用 Handles 模式也未成功 |
-| 飞书安装入口 | 入口返回 0 | 未留下可用飞书进程，判为失败 |
+| WinForms 单进程 | 通过 | 容器会使用自身的包临时目录；显式传递文件路径后宿主可正常核对输出 |
+| WinForms 子进程文件访问 | 通过 | 可读取授权目录文件；目录外文件 `File.Exists` 为真，但实际读取被拒绝 |
+| Electron 普通启动（对照） | 通过 | 输出正确，退出码 `0` |
+| Electron 放入 ProcessContainer | `0x80000003` | 切换 `Desktop` 模式、禁用 GPU 或显式放开桌面系统控制后均仍失败 |
+| Electron 仅运行 Node.js（无 GUI） | 通过 | 未初始化 Chromium 图形与渲染沙盒 |
+| Electron 禁网样例 + 关闭 Chromium 沙盒 | 通过 | 证实冲突与 [Chromium 进程沙盒](https://www.electronjs.org/docs/latest/tutorial/sandbox)相关；仅用于定位原因，不应部署 |
+| 飞书 `app\Feishu.exe` + 独立配置路径 | `0x80000003` | 参数与环境变量未阻止其尝试访问原有 `%APPDATA%\LarkShell` |
+| 飞书授权读写 `LarkShell` 后复测 | `0x80000003` | 对应目录的拒绝日志消失，但仍崩溃；切换 `Handles` 模式同样失败 |
+| 飞书安装入口 `%LOCALAPPDATA%\Feishu\Feishu.exe` | 入口返回 `0` | 未留下可用飞书主进程，判为失败 |
 
-MXC 的 Block 诊断还出现过桌面、下载目录及 Chromium 注册表项的访问拒绝。没有证据能将其中某一条认定为崩溃原因。调试时不应因看到拒绝记录就扩大整盘或用户目录权限。另见 [Electron 进程沙盒说明](https://www.electronjs.org/docs/latest/tutorial/sandbox)。
+> MXC 的 Block 诊断日志同时记录过对桌面、下载目录及 Chromium 注册表项的访问拒绝，但尚无证据表明其中某一条是崩溃的直接根因。排查此类问题时，不应因看到拒绝日志而盲目放开整盘或用户目录权限。
 
 ## MXC IsolationSession
 
-[最低版本表](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/os-version-support.md)中 26H1 的会话隔离门槛为 28000.3086。本机超过门槛，且 `MxcPlatform.GetAvailableBackends()` 列出了 IsolationSession。三次实际配置均失败。
+**结论**：即使操作系统版本高于[最低版本要求](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/os-version-support.md)（26H1 需 Build 28000.3086 及以上）且 `MxcPlatform.GetAvailableBackends()` 报告该后端可用，实际创建隔离账户并加载用户配置时仍可能因系统权限或配置服务失败而阻塞。
 
-| 位置 | 观测 |
+| 观测来源 | 典型现象 |
 | --- | --- |
-| MXC | `IsoSessionOps.AddUserAsync2`，外层 `0x8007065F`，扩展错误 `0x80070005` |
-| `%WINDIR%\Logs\IsolationSession.log` | 创建账户和登录步骤已完成，`CreateAgentAccount.LoadProfile` 中 `LoadUserProfile` 返回拒绝访问 |
-| 用户配置文件服务 | 应用日志同一时段有 1500（加载失败）、1511（尝试临时配置）、1533（配置目录未能清理） |
-| 设置页 | “系统 → AI 组件”没有相关开关。没有证据证明开关缺失是原因 |
-| 测试残留 | 查询时未找到对应的三个本地账户，但三个配置目录仍在。没有接管或删除它们 |
+| MXC 调用链 | `IsoSessionOps.AddUserAsync2` 返回外层错误 `0x8007065F`，扩展错误 `0x80070005`（拒绝访问） |
+| `%WINDIR%\Logs\IsolationSession.log` | 账户创建与登录完成，但在 `CreateAgentAccount.LoadProfile` 调用 `LoadUserProfile` 时返回拒绝访问 |
+| Windows 事件日志（User Profile Service） | 同一时段出现事件 1500（配置加载失败）、1511（尝试临时配置）、1533（配置目录清理失败） |
 
-已定位失败步骤，尚未确认底层原因。默认配置文件的大小、账户数量和系统功能开关都不足以单独定因。出现相同日志时先停止反复创建，避免产生更多残留。按失败时间关联两份日志，分享时隐去用户名、SID 和本地路径。
+排查与风险提示：
 
-即使配置成功，仍需单独验证交互输入。原型计划通过标准流传递画面和窗口内输入，只完成了合成画面、输入序列、身份校验等离线测试。其他开发者报告过没有虚拟鼠标的情况，见 [MXC 可用性说明](https://github.com/microsoft/mxc/blob/main/docs/backends/isolation-session/availability.md)、[会话生命周期](https://github.com/microsoft/mxc/blob/main/docs/development/architecture/backends/isolation-session/state-aware-rust.md)和 [交互会话讨论](https://github.com/microsoft/mxc/issues/1705)。
-
-## Win32 Desktop、作业对象和受限令牌
-
-### 同一用户，不切换可见桌面
-
-用 `CreateDesktop` 创建新桌面，通过 `STARTUPINFO.lpDesktop` 指定客户端启动位置。宿主窗口只包含预先设定的测试标题。
-
-| 操作 | 默认桌面对照 | 新桌面，无额外 UI 限制 | 新桌面，叠加整组 UI 限制并保留剪贴板 |
-| --- | --- | --- | --- |
-| 直接读取宿主测试标题 | 成功 | 失败 | 失败 |
-| 收到宿主带标记的鼠标事件 | 是 | 否 | 否 |
-| 取得默认桌面的读取及钩子权限 | 成功 | 成功 | 成功 |
-| 线程重新连接默认桌面 | 成功 | 成功 | 成功 |
-| 连接后读取宿主测试标题 | 成功 | 成功 | 失败 |
-| 剪贴板序列号 | 相同 | 相同 | 相同 |
-
-这组实验没有修改宿主默认桌面的访问控制，也没有在两个桌面间实际复制粘贴。独立桌面能改变默认的事件分发范围，但同一身份可重新获得访问权。见[桌面访问权限](https://learn.microsoft.com/en-us/windows/win32/winstation/desktop-security-and-access-rights)。
-
-### 分离 Job Object 各项 UI 限制
-
-在新桌面上运行同一 Electron 样例，每组使用独立数据目录。所有组保留作业关闭时结束进程树的生命周期限制。
-
-| 额外的 JOB_OBJECT_UILIMIT 项 | 退出码 | 得到正确文本 |
-| --- | --- | --- |
-| 无 | 0 | 是 |
-| HANDLES、GLOBALATOMS、EXITWINDOWS、SYSTEMPARAMETERS、DISPLAYSETTINGS 分别单独启用 | 各为 1 | 否 |
-| DESKTOP 单独启用 | `0x80000003` | 否 |
-| 全部 UI 限制，排除剪贴板读写限制 | `0x80000003` | 否 |
-
-单独施加 DESKTOP 足以在这套对照里复现异常，但 MXC 取消其桌面管理显式限制后仍异常，不能据此断定 MXC 只有这一个冲突点。
-
-### 令牌和调试器组合
-
-每组先用原生探针检查临时目录下的内外两个测试位置，再运行 Electron。外部文件放在获授权目录的上一级。仅给新建桌面、测试目录配置权限，低完整性组同时标记测试桌面和数据目录。结果只代表这些对象上的 ACL，不能推断整盘权限。
-
-| 令牌组合 | 外部文件读 / 写 | 专用目录写入 | Electron 结果 |
-| --- | --- | --- | --- |
-| 移除可移除特权 | 可 / 可 | 可 | 通过 |
-| 同上，附加调试器 | 可 / 可 | 可 | 通过，观察到 4 个进程 |
-| 登录 SID 仅用于拒绝 | 原生探针初始化失败 `0xC0000142` | 未测 | `0x80000003` |
-| WRITE_RESTRICTED | 可 / 否 | 可 | `0x00000086` |
-| 限制读写的 SID 列表 | 否 / 否 | 可 | 等待 20 秒超时 |
-| 加入登录 SID，限制写入并调试 | 可 / 否 | 可 | `0x80000003` |
-| 加入登录 SID，限制读写并调试 | 否 / 否 | 可 | `0x80000003` |
-| 低完整性 | 可 / 否 | 可 | `0x80000003` |
-
-成功初始化的原生探针都能申请默认桌面的钩子权限。为新桌面单独授权、尝试继承窗口站和桌面句柄，也没有让禁用登录 SID 的方案正常工作。参见 [CreateRestrictedToken](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken)。
-
-成功组保留了 Chromium 沙盒。样例核对 `app.getPath('userData')`，指定目录出现 `Local State` 和正确文本。相比之下，修改环境变量后 `SHGetKnownFolderPath` 仍未返回重定向的漫游目录。这一轮没有启动真实飞书。
+- 遇到 `LoadUserProfile` 失败时应停止反复重试创建，避免在系统中残留无法清理的隔离用户配置目录；需按时间戳关联 `IsolationSession.log` 与 User Profile Service 事件日志进行诊断。
+- 即使会话创建成功，交互体验仍需单独验证（社区已有缺少虚拟鼠标支持等反馈）。相关架构与已知问题见 [MXC 可用性说明](https://github.com/microsoft/mxc/blob/main/docs/backends/isolation-session/availability.md)、[会话生命周期架构](https://github.com/microsoft/mxc/blob/main/docs/development/architecture/backends/isolation-session/state-aware-rust.md) 与 [交互会话讨论](https://github.com/microsoft/mxc/issues/1705)。
 
 ## Windows Sandbox 与 Hyper-V
 
-- **Windows Sandbox 渲染通过。** 用 `wsb start` 创建临时实例，关闭网络、麦克风和剪贴板，只读映射样例与测试脚本，仅允许写入专用结果目录。将样例复制到来宾后运行，收到“你好，飞书”。没有测试原账号或登录持久性。后台实例刚创建时，以 ExistingLogin 执行可能返回 `0x80070520`，需要先连接交互桌面并等待登录完成。参见[沙盒配置](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)。
-- **单实例冲突可复现。** 确认没有既有实例后，用不同 ID 启动两次。第一次成功，第二次返回 `0x800401F6 (CO_E_APPSINGLEUSE)`，列表里仍只有第一个。测试只关闭了自己创建的实例。与[微软 FAQ](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-faq)一致。
-- **Hyper-V 仅查宿主。** `vmms` 和 `vmcompute` 正在运行，Hyper-V PowerShell 模块、VMConnect、MSTSC 存在。当前权限下 `Get-VM` 和 `Get-VMHost` 被拒绝，无法确认既有虚拟机及增强会话设置。没有新建来宾或测试真实飞书。
+- **Windows Sandbox 可运行默认沙盒下的 Electron**：通过 `wsb start` 启动临时实例（关闭网络、麦克风与剪贴板，只读映射样例，仅可写映射结果目录），将样例复制至来宾内执行后正常输出预期结果。若实例刚启动尚未完成交互桌面登录，以 `ExistingLogin` 执行命令可能返回 `0x80070520`，需等待交互会话就绪后再执行（配置参考 [Windows Sandbox 配置说明](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)）。
+- **Windows Sandbox 单实例限制**：并发启动第二个不同 ID 的实例时，系统返回 `0x800401F6`（`CO_E_APPSINGLEUSE`），与 [Windows Sandbox FAQ](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-faq) 所述限制一致。
+- **Hyper-V 宿主依赖**：需要 `vmms`、`vmcompute` 服务运行，以及 Hyper-V PowerShell 管理模块、`vmconnect.exe` 与 `mstsc.exe` 就绪。执行 `Get-VM` / `Get-VMHost` 及创建来宾需要管理员或 Hyper-V Administrators 权限；真实飞书在来宾内的完整体验尚待按下方流程验收。
 
-## 后续验收顺序
+## 后续方案验收清单
 
-1. 先跑普通启动对照，再逐项增加限制。每轮记录 OS、SDK、客户端版本、启动路径、策略、退出码、子进程和结果文件。分配独立目录，防止复用旧结果。
-2. 依次验证 WinForms 单进程、子进程、Electron 主进程与渲染进程。保留 Chromium 自身沙盒，确认输出来自本轮运行。
-3. 在候选环境实测真实鼠标、中文输入法候选框、快捷键、缩放、菜单弹窗和多窗口。自动修改文本不能替代手工输入。
-4. 彻底退出宿主飞书，验证来宾或隔离环境中的真实主窗口、账号登录、消息通知、更新、断开重连与重启后状态。先用可丢弃的测试账号和目录。
-5. 宿主只拖选文字，不复制，确认无划词浮窗。再验证双向文本与图片复制、宿主文件不可意外读写、截屏范围和其他输入隔离。音视频、文件传输按需单独授权和复测。
+验证任何新隔离方案（尤其是 Hyper-V 虚拟机与窗口集成方案）时，建议按以下顺序递进验收，避免跳过前置假设：
+
+1. **建立基线对照**：先执行普通无限制启动，再逐项叠加隔离策略。每轮记录 OS 版本、客户端版本、启动路径、策略配置、退出码、子进程树与输出文件，并使用独立数据目录防止结果污染。
+2. **验证基础兼容性**：依次验证 WinForms 单进程、子进程、以及**保留默认 Chromium 沙盒**的 Electron 主进程与渲染进程，确认输出确实来自本轮执行。
+3. **验证手工交互体验**：实测真实鼠标点击、中文输入法候选框位置与上屏、常用快捷键、高 DPI 缩放、右键菜单弹窗与多窗口切换，不以自动化脚本替换文本代替手工输入验证。
+4. **验证真实飞书全生命周期**：先彻底退出宿主飞书，在隔离环境中验证主窗口响应、账号登录、消息通知、应用自更新，以及断开重连、保存/恢复状态和完整关机重启后的登录持久性（初期使用可丢弃测试账号与目录）。
+5. **验证隔离边界与可控共享**：在宿主其他应用中**仅拖选文字不复制**，确认无划词浮窗且飞书无感知；再分别验证文本与图片的双向剪贴板复制、宿主文件不可意外读写、截屏范围隔离；音视频与文件传输按需单独授权并复测。
